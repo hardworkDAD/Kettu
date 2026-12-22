@@ -15,6 +15,7 @@ import {
   type HtmlPreviewBlockReason,
 } from '@shared/html-preview'
 import type { Platform } from '@shared/platform'
+import { isPort } from '@shared/remote/address'
 import { HostError, invalidParams, notFound } from './errors'
 import { t } from './i18n'
 import { pathKey } from './paths'
@@ -28,6 +29,14 @@ export interface HtmlPreviewsDeps {
 
 const HOST = '127.0.0.1'
 const TOKEN_BYTES = 24
+
+// A tunnel preserves the browser's port in Host. Compare the whole authority so a rebound
+// domain, an alias or a non-canonical port cannot stand in for the literal loopback address.
+function isTunnelHost(host: string | undefined): boolean {
+  if (!host?.startsWith(`${HOST}:`)) return false
+  const port = Number(host.slice(HOST.length + 1))
+  return isPort(port) && host === `${HOST}:${port}`
+}
 
 // No CORS header, so another site's page reads nothing; the token stays out of Referer headers.
 const HEADERS = {
@@ -58,24 +67,30 @@ function refusedError(reason: HtmlPreviewBlockReason, relativePath: string): Hos
   }
 }
 
+// A device preview must never relax the port check for an existing local link.
+type PreviewTokens = { local?: string; device?: string }
+
 /**
- * Every session gets one random token, and its pages are at `/<token>/<path in its folder>`: only
- * GET and HEAD, no folder listed, nothing outside the folder, and no sensitive VCS/secret path or
- * hidden filename, even through a link. Ordinary dot-prefixed directories inside the folder (such
- * as `.answers/`, `.gemini/`, `.kettu/`) are served. The tokens live in memory, so they end with
- * the session or the host.
+ * A session gets separate random tokens for local and paired device previews. Its pages are at
+ * `/<token>/<path in its folder>`: only GET and HEAD, no folder listed, nothing outside the folder,
+ * and no sensitive VCS/secret path or hidden filename, even through a link. Ordinary dot-prefixed
+ * directories such as `.answers/` are served. Tokens end with the session or the host.
  */
 export class HtmlPreviews {
   private server: http.Server | null = null
   private starting: Promise<number> | null = null
   private port: number | null = null
-  private readonly bySession = new Map<string, string>()
+  private readonly bySession = new Map<string, PreviewTokens>()
   private readonly byToken = new Map<string, string>()
 
   constructor(private readonly deps: HtmlPreviewsDeps) {}
 
   /** The address of an HTML file of the session's folder; the server starts on the first. */
-  async url(sessionId: string, relativePath: string): Promise<string> {
+  async url(
+    sessionId: string,
+    relativePath: string,
+    source: keyof PreviewTokens = 'local',
+  ): Promise<string> {
     const folder = this.deps.folderOf(sessionId)
     if (folder === null) throw notFound(t('session.notFound'))
     const checked = checkPreviewRelativePath(relativePath, this.deps.platform)
@@ -92,10 +107,12 @@ export class HtmlPreviews {
       throw refusedError(resolved.reason, relativePath)
     }
     const port = await this.start()
-    let token = this.bySession.get(sessionId)
+    const tokens = this.bySession.get(sessionId) ?? {}
+    let token = tokens[source]
     if (!token) {
       token = randomBytes(TOKEN_BYTES).toString('base64url')
-      this.bySession.set(sessionId, token)
+      tokens[source] = token
+      this.bySession.set(sessionId, tokens)
       this.byToken.set(token, sessionId)
     }
     return `http://${HOST}:${port}/${token}/${segments.map(encodeURIComponent).join('/')}`
@@ -122,10 +139,11 @@ export class HtmlPreviews {
   }
 
   private forget(sessionId: string): void {
-    const token = this.bySession.get(sessionId)
-    if (token === undefined) return
+    const tokens = this.bySession.get(sessionId)
+    if (!tokens) return
     this.bySession.delete(sessionId)
-    this.byToken.delete(token)
+    if (tokens.local) this.byToken.delete(tokens.local)
+    if (tokens.device) this.byToken.delete(tokens.device)
   }
 
   private start(): Promise<number> {
@@ -165,13 +183,15 @@ export class HtmlPreviews {
       res.writeHead(405, { ...HEADERS, Allow: 'GET, HEAD' }).end()
       return
     }
-    // A domain rebound to this address sends its own name; only the address itself is served.
-    if (this.port === null || req.headers.host !== `${HOST}:${this.port}`) return answer(res, 403)
+    const host = req.headers.host
+    const direct = host === `${HOST}:${this.port}`
+    if (this.port === null || (!direct && !isTunnelHost(host))) return answer(res, 403)
     const target = (req.url ?? '').split('?')[0]!
     if (!target.startsWith('/')) return answer(res, 404)
     const [token = '', ...rest] = target.slice(1).split('/')
     const sessionId = this.byToken.get(token)
     if (sessionId === undefined) return answer(res, 404)
+    if (!direct && this.bySession.get(sessionId)?.device !== token) return answer(res, 403)
     const folder = this.deps.folderOf(sessionId)
     if (folder === null) {
       this.forget(sessionId)
