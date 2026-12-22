@@ -12442,7 +12442,8 @@ export class AgentHost {
         ),
       'files.delete': ({ projectPath, paths, permanently }) =>
         this.filesCall(projectPath, (root) => this.files.delete(root, paths, permanently === true)),
-      'files.preview': ({ sessionId, path }) => this.htmlPreviews.url(sessionId, path),
+      'files.preview': ({ sessionId, path }, { device }) =>
+        this.htmlPreviews.url(sessionId, path, device ? 'device' : 'local'),
       'fs.roots': () => this.hostFs.roots(),
       'fs.listDir': ({ path, includeHidden, limit }) =>
         this.hostFs.listDir({

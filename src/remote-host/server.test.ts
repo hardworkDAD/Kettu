@@ -417,6 +417,25 @@ describe('a paired device', () => {
     ])
   })
 
+  it('issues device preview links only from a paired port, never from request fields', async () => {
+    const t = await setup({ withAgent: true })
+    const device = await t.connect()
+    await device.first
+    const window = t.agent.connect()
+    const { id: sessionId } = await window.request('sessions.create', {
+      agentId: 'fake-agent',
+      projectPath: t.agent.project,
+    })
+    await writeFile(path.join(t.agent.project, 'index.html'), '<p>preview</p>')
+    const params = { sessionId, path: 'index.html' }
+    const remote = await device.port.request('files.preview', params)
+    const local = await window.request('files.preview', params)
+    expect(remote).not.toBe(local)
+    const forged = { ...params, source: 'device', device: true }
+    expect(await window.request('files.preview', forged)).toBe(local)
+    expect(await device.port.request('files.preview', params)).toBe(remote)
+  })
+
   it('allows paired devices to attach an outside host folder without modifying projects', async () => {
     const t = await setup({ withAgent: true })
     const device = await t.connect()

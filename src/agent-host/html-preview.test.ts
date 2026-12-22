@@ -185,7 +185,7 @@ describe('HtmlPreviews', () => {
     expect((await send(port, `/${token}/a%20b.css`)).status).toBe(200)
   })
 
-  it('gives each session one token, and none to a session it does not know', async () => {
+  it('reuses a token within a session, and gives none to a session it does not know', async () => {
     const { previews, folders, root, url } = await setup()
     await writeFile(path.join(root, 'about.htm'), '<p>about</p>')
     expect(new URL(await previews.url('s1', 'about.htm')).pathname.split('/')[1]).toBe(
@@ -317,6 +317,52 @@ describe('HtmlPreviews', () => {
       const answer = await send(port, `/${token}/style.css`, method)
       expect(answer.status).toBe(405)
       expect(answer.headers.allow).toBe('GET, HEAD')
+    }
+  })
+
+  it('allows a remapped loopback port only for the paired device preview', async () => {
+    const { previews, url, port } = await setup()
+    const headers = { host: `127.0.0.1:${port === 4041 ? 4042 : 4041}` }
+    const remote = new URL(await previews.url('s1', 'index.html', 'device'))
+    expect(remote.port).toBe(url.port)
+    expect(remote.pathname).not.toBe(url.pathname)
+    expect(await previews.url('s1', 'index.html', 'device')).toBe(remote.href)
+    expect(await previews.url('s1', 'index.html')).toBe(url.href)
+    expect((await send(port, url.pathname, 'GET', headers)).status).toBe(403)
+    expect((await send(port, url.pathname)).status).toBe(200)
+    const page = await send(port, remote.pathname, 'GET', headers)
+    expect(page.status).toBe(200)
+    expect(page.headers['access-control-allow-origin']).toBeUndefined()
+    expect(page.headers['cross-origin-resource-policy']).toBe('same-origin')
+    const css = new URL('style.css', remote).pathname
+    expect((await send(port, css, 'GET', headers)).body).toBe('body { color: red }')
+    expect((await send(port, css, 'HEAD', headers)).status).toBe(200)
+    expect((await send(port, remote.pathname, 'POST', headers)).status).toBe(405)
+    const secret = new URL('.env', remote).pathname
+    expect((await send(port, secret, 'GET', headers)).status).toBe(404)
+    expect((await send(port, '/unknown/index.html', 'GET', headers)).status).toBe(404)
+    previews.end(['s1'])
+    expect((await send(port, remote.pathname, 'GET', headers)).status).toBe(404)
+    expect((await send(port, url.pathname)).status).toBe(404)
+  })
+
+  it('rejects non-loopback or malformed Host values even for device previews', async () => {
+    const { previews, port } = await setup()
+    const { pathname } = new URL(await previews.url('s1', 'index.html', 'device'))
+    for (const host of [
+      'evil.test:4041',
+      'localhost:4041',
+      '127.0.0.2:4041',
+      '127.0.0.1.evil.test:4041',
+      '127.0.0.1:4041@evil.test',
+      '127.0.0.1',
+      '127.0.0.1:',
+      '127.0.0.1:0',
+      '127.0.0.1:65536',
+      '127.0.0.1:04041',
+      '127.0.0.1:1e3',
+    ]) {
+      expect((await send(port, pathname, 'GET', { host })).status, host).toBe(403)
     }
   })
 
